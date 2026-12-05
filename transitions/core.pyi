@@ -115,6 +115,8 @@ class EventData:
     transition: Optional[Transition]
     error: Optional[Exception]
     result: Optional[bool]
+    phase: Optional[str]
+    failed_state: Optional[State]
     def __init__(self, state: Optional[State], event: Optional[Event], machine: Machine, model: object,
                  args: Iterable[Any], kwargs: Dict[str, Any]) -> None: ...
     def update(self, state: Union[State, str, Enum]) -> None: ...
@@ -137,6 +139,9 @@ class Machine:
     separator: str
     wildcard_all: str
     wildcard_same: str
+    PHASE_PREPARE: str
+    PHASE_EXIT: str
+    PHASE_ENTER: str
     state_cls: Type[State]
     transition_cls: Type[Transition]
     event_cls: Type[Event]

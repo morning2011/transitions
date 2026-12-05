@@ -690,6 +690,57 @@ class TestNestedTransitions(TestTransitions):
         assert mock.called
         assert m.is_B_D()
 
+    def test_failure_audit_nested_phases(self):
+        states = ['A', {'name': 'B', 'states': ['C', 'D']}]
+        sep = self.machine_cls.state_cls.separator
+
+        # prepare failure: the model remains in the root state A
+        records = []
+        m = self.machine_cls(states=states, initial='A', send_event=True,
+                             finalize_event=records.append)
+        m.add_transition('go', 'A', 'B{0}C'.format(sep))
+        m.prepare_event.append(partial(self.stuff.this_raises, ValueError))
+        with self.assertRaises(ValueError):
+            m.go()
+        self.assertEqual(m.state, 'A')
+        self.assertEqual(len(records), 1)
+        event_data = records[0]
+        self.assertEqual(event_data.phase, self.machine_cls.PHASE_PREPARE)
+        self.assertEqual(event_data.failed_state.name, 'A')
+        self.assertIsInstance(event_data.error, ValueError)
+
+        # exit failure: model stays in A
+        records = []
+        m = self.machine_cls(states=states, initial='A', send_event=True,
+                             finalize_event=records.append)
+        m.add_transition('go', 'A', 'B{0}C'.format(sep))
+        m.get_state('A').on_exit.append(partial(self.stuff.this_raises, RuntimeError))
+        with self.assertRaises(RuntimeError):
+            m.go()
+        self.assertEqual(m.state, 'A')
+        event_data = records[0]
+        self.assertEqual(event_data.phase, self.machine_cls.PHASE_EXIT)
+        self.assertEqual(event_data.failed_state.name, 'A')
+
+        # enter failure: the model state was already updated to the nested destination;
+        # the audit record must be reconciled to that actually visible nested state
+        records = []
+        m = self.machine_cls(states=states, initial='A', send_event=True,
+                             finalize_event=records.append)
+        m.add_transition('go', 'A', 'B{0}C'.format(sep))
+        m.get_state('B{0}C'.format(sep)).on_enter.append(
+            partial(self.stuff.this_raises, RuntimeError))
+        with self.assertRaises(RuntimeError):
+            m.go()
+        self.assertEqual(m.state, 'B{0}C'.format(sep))
+        self.assertEqual(len(records), 1)
+        event_data = records[0]
+        self.assertEqual(event_data.phase, self.machine_cls.PHASE_ENTER)
+        self.assertIs(event_data.state, event_data.failed_state)
+        self.assertEqual(event_data.model.state, 'B{0}C'.format(sep))
+        self.assertIsInstance(event_data.error, RuntimeError)
+        self.assertFalse(event_data.result)
+
     def test_nested_queued_remap(self):
         states = ['A', 'done',
                   {'name': 'B', 'remap': {'done': 'done'},

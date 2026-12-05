@@ -2,6 +2,7 @@
 
 ## 0.9.4 ()
 
+- Feature: Failure audit for the `prepare`, exit and enter phases of an event. `EventData` now provides `phase` (one of `Machine.PHASE_PREPARE`, `PHASE_EXIT`, `PHASE_ENTER`) marking the phase that raised, and `failed_state` holding the state visible on the model at failure time. `EventData.state` is reconciled with the visible model state so that `on_exception`/`finalize_event` callbacks observe consistent event result, visible state and finalize records. Exception propagation and successful transition behavior are unchanged; each failed event leaves exactly one attributed finalize record.
 - Bug #688: `Machine.remove_transitions` did not work with `State` and `Enum` even though the signature implied this (thanks @hookokoko)
 - PR #696: Improve handling of `StrEnum` which were previously confused as string (thanks @jbrocher)
 - Bug #697: An empty string as a destination made a transition internal but only `dest=None` should do this (thanks @rudy-lath-vizio)

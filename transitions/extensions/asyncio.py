@@ -111,59 +111,68 @@ class AsyncTransition(Transition):
         Returns: boolean indicating whether or not the transition was
             successfully executed (True if successful, False if not).
         """
+        machine = event_data.machine
         _LOGGER.debug("%sInitiating transition from state %s to state %s...",
-                      event_data.machine.name, self.source, self.dest)
+                      machine.name, self.source, self.dest)
 
-        await event_data.machine.callbacks(self.prepare, event_data)
-        _LOGGER.debug("%sExecuted callbacks before conditions.", event_data.machine.name)
+        event_data.phase = machine.PHASE_PREPARE
+        await machine.callbacks(self.prepare, event_data)
+        _LOGGER.debug("%sExecuted callbacks before conditions.", machine.name)
 
         if not await self._eval_conditions(event_data):
+            event_data.phase = None
             return False
 
-        machine = event_data.machine
         # cancel running tasks since the transition will happen
         await machine.cancel_running_transitions(event_data.model)
 
-        await event_data.machine.callbacks(event_data.machine.before_state_change, event_data)
-        await event_data.machine.callbacks(self.before, event_data)
-        _LOGGER.debug("%sExecuted callback before transition.", event_data.machine.name)
+        await machine.callbacks(machine.before_state_change, event_data)
+        await machine.callbacks(self.before, event_data)
+        _LOGGER.debug("%sExecuted callback before transition.", machine.name)
 
         if self.dest is not None:  # if self.dest is None this is an internal transition with no actual state change
             await self._change_state(event_data)
 
-        await event_data.machine.callbacks(self.after, event_data)
-        await event_data.machine.callbacks(event_data.machine.after_state_change, event_data)
-        _LOGGER.debug("%sExecuted callback after transition.", event_data.machine.name)
+        await machine.callbacks(self.after, event_data)
+        await machine.callbacks(machine.after_state_change, event_data)
+        _LOGGER.debug("%sExecuted callback after transition.", machine.name)
+        event_data.phase = None
         return True
 
     async def _change_state(self, event_data):
-        if hasattr(event_data.machine, "model_graphs"):
-            graph = event_data.machine.model_graphs[id(event_data.model)]
+        machine = event_data.machine
+        if hasattr(machine, "model_graphs"):
+            graph = machine.model_graphs[id(event_data.model)]
             graph.reset_styling()
             graph.set_previous_transition(self.source, self.dest)
-        await event_data.machine.get_state(self.source).exit(event_data)
-        event_data.machine.set_state(self.dest, event_data.model)
-        event_data.update(getattr(event_data.model, event_data.machine.model_attribute))
-        dest = event_data.machine.get_state(self.dest)
+        event_data.phase = machine.PHASE_EXIT
+        await machine.get_state(self.source).exit(event_data)
+        machine.set_state(self.dest, event_data.model)
+        event_data.update(getattr(event_data.model, machine.model_attribute))
+        dest = machine.get_state(self.dest)
+        event_data.phase = machine.PHASE_ENTER
         await dest.enter(event_data)
         if dest.final:
-            await event_data.machine.callbacks(event_data.machine.on_final, event_data)
+            await machine.callbacks(machine.on_final, event_data)
 
 
 class NestedAsyncTransition(AsyncTransition, NestedTransition):
     """Representation of an asynchronous transition managed by a ``HierarchicalMachine`` instance."""
     async def _change_state(self, event_data):
-        if hasattr(event_data.machine, "model_graphs"):
-            graph = event_data.machine.model_graphs[id(event_data.model)]
+        machine = event_data.machine
+        if hasattr(machine, "model_graphs"):
+            graph = machine.model_graphs[id(event_data.model)]
             graph.reset_styling()
             graph.set_previous_transition(self.source, self.dest)
         state_tree, exit_partials, enter_partials = self._resolve_transition(event_data)
+        event_data.phase = machine.PHASE_EXIT
         for func in exit_partials:
             await func()
         self._update_model(event_data, state_tree)
+        event_data.phase = machine.PHASE_ENTER
         for func in enter_partials:
             await func()
-        with event_data.machine():
+        with machine():
             on_final_cbs, _ = self._final_check(event_data, state_tree, enter_partials)
             for on_final_cb in on_final_cbs:
                 await on_final_cb()
@@ -198,6 +207,14 @@ class AsyncEvent(Event):
             _LOGGER.error("%sException was raised while processing the trigger '%s': %s",
                           self.machine.name, event_data.event.name, repr(err))
             event_data.error = err
+            # Reconcile the audit context with the state actually visible on the model so that
+            # on_exception/finalize callbacks observe the same state the model is left in.
+            # event_data.phase still identifies the phase that failed (prepare, exit or enter).
+            try:
+                event_data.failed_state = self.machine.get_model_state(event_data.model)
+                event_data.state = event_data.failed_state
+            except BaseException:  # pylint: disable=broad-except; audit must not mask the original error
+                event_data.failed_state = None
             if self.machine.on_exception:
                 await self.machine.callbacks(self.machine.on_exception, event_data)
             else:
@@ -214,6 +231,7 @@ class AsyncEvent(Event):
         return event_data.result
 
     async def _process(self, event_data):
+        event_data.phase = self.machine.PHASE_PREPARE
         await self.machine.callbacks(self.machine.prepare_event, event_data)
         _LOGGER.debug("%sExecuted machine preparation callbacks before conditions.", self.machine.name)
         for trans in self.transitions[event_data.state.name]:
@@ -221,6 +239,7 @@ class AsyncEvent(Event):
             event_data.result = await trans.execute(event_data)
             if event_data.result:
                 break
+        event_data.phase = None
 
 
 class NestedAsyncEvent(NestedEvent):
@@ -260,6 +279,7 @@ class NestedAsyncEvent(NestedEvent):
 
     async def _process(self, event_data):
         machine = event_data.machine
+        event_data.phase = machine.PHASE_PREPARE
         await machine.callbacks(event_data.machine.prepare_event, event_data)
         _LOGGER.debug("%sExecuted machine preparation callbacks before conditions.", machine.name)
 
@@ -268,6 +288,7 @@ class NestedAsyncEvent(NestedEvent):
             event_data.result = await trans.execute(event_data)
             if event_data.result:
                 break
+        event_data.phase = None
 
 
 class AsyncMachine(Machine):
@@ -554,6 +575,14 @@ class HierarchicalAsyncMachine(HierarchicalMachine, AsyncMachine):
             event_data.result = self._check_event_result(res, event_data.model, trigger)
         except BaseException as err:  # pylint: disable=broad-except; Exception will be handled elsewhere
             event_data.error = err
+            # Reconcile the audit context with the state actually visible on the model so that
+            # on_exception/finalize callbacks observe the same state the model is left in.
+            # event_data.phase still identifies the phase that failed (prepare, exit or enter).
+            try:
+                event_data.failed_state = self.get_model_state(event_data.model)
+                event_data.state = event_data.failed_state
+            except BaseException:  # pylint: disable=broad-except; audit must not mask the original error
+                event_data.failed_state = None
             if self.on_exception:
                 await self.callbacks(self.on_exception, event_data)
             else:

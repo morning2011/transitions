@@ -144,6 +144,7 @@ class NestedEvent(Event):
 
     def _process(self, event_data):
         machine = event_data.machine
+        event_data.phase = machine.PHASE_PREPARE
         machine.callbacks(event_data.machine.prepare_event, event_data)
         _LOGGER.debug("%sExecuted machine preparation callbacks before conditions.", machine.name)
         for trans in self.transitions[event_data.source_name]:
@@ -151,6 +152,7 @@ class NestedEvent(Event):
             event_data.result = trans.execute(event_data)
             if event_data.result:
                 break
+        event_data.phase = None
 
 
 class NestedEventData(EventData):
@@ -282,9 +284,11 @@ class NestedTransition(Transition):
 
     def _change_state(self, event_data):
         state_tree, exit_partials, enter_partials = self._resolve_transition(event_data)
+        event_data.phase = event_data.machine.PHASE_EXIT
         for func in exit_partials:
             func()
         self._update_model(event_data, state_tree)
+        event_data.phase = event_data.machine.PHASE_ENTER
         for func in enter_partials:
             func()
         with event_data.machine():
@@ -914,6 +918,14 @@ class HierarchicalMachine(Machine):
             event_data.result = self._check_event_result(res, event_data.model, trigger)
         except BaseException as err:  # pylint: disable=broad-except; Exception will be handled elsewhere
             event_data.error = err
+            # Reconcile the audit context with the state actually visible on the model so that
+            # on_exception/finalize callbacks observe the same state the model is left in.
+            # event_data.phase still identifies the phase that failed (prepare, exit or enter).
+            try:
+                event_data.failed_state = self.get_model_state(event_data.model)
+                event_data.state = event_data.failed_state
+            except BaseException:  # pylint: disable=broad-except; audit must not mask the original error
+                event_data.failed_state = None
             if self.on_exception:
                 self.callbacks(self.on_exception, event_data)
             else:

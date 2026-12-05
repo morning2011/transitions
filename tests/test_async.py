@@ -45,7 +45,7 @@ class TestAsync(TestTransitions):
         raise TimeoutError("Callback was not cancelled!")
 
     @staticmethod
-    def raise_value_error():
+    def raise_value_error(*args, **kwargs):
         raise ValueError("ValueError raised.")
 
     @staticmethod
@@ -545,6 +545,120 @@ class TestAsync(TestTransitions):
         async def run():
             self.assertTrue(await m.to_B())
             self.assertTrue(mock.called)
+
+        asyncio.run(run())
+
+    def test_failure_audit_condition_fail_is_not_error(self):
+        async def condition(*args, **kwargs):
+            return False
+
+        async def run():
+            records = []
+            m = self.machine_cls(states=['A', 'B'], initial='A', send_event=True,
+                                 finalize_event=records.append)
+            m.add_transition('go', 'A', 'B', conditions=condition)
+            self.assertFalse(await m.go())
+            self.assertEqual(m.state, 'A')
+            event_data = records[0]
+            self.assertIsNone(event_data.error)
+            self.assertIsNone(event_data.failed_state)
+            self.assertIsNone(event_data.phase)
+            self.assertFalse(event_data.result)
+
+        asyncio.run(run())
+
+    async def _run_audit_phase(self, failing_phase, expected_phase, visible_state):
+        records = []
+
+        def finalize_callback(event_data):
+            records.append(event_data)
+
+        m = self.machine_cls(states=['A', 'B'], initial='A', send_event=True,
+                             finalize_event=finalize_callback)
+        m.add_transition('go', 'A', 'B')
+        if failing_phase == 'prepare':
+            m.prepare_event.append(self.raise_value_error)
+        elif failing_phase == 'exit':
+            m.get_state('A').on_exit.append(self.raise_value_error)
+        elif failing_phase == 'enter':
+            m.get_state('B').on_enter.append(self.raise_value_error)
+        with self.assertRaises(ValueError):
+            await m.go()
+        self.assertEqual(m.state, visible_state)
+        self.assertEqual(len(records), 1)
+        event_data = records[0]
+        self.assertEqual(event_data.phase, expected_phase)
+        self.assertIsInstance(event_data.error, ValueError)
+        self.assertFalse(event_data.result)
+        self.assertEqual(event_data.state.name, visible_state)
+        self.assertEqual(event_data.failed_state.name, visible_state)
+        self.assertEqual(event_data.model.state, visible_state)
+
+    def test_failure_audit_prepare_phase(self):
+        asyncio.run(self._run_audit_phase(
+            'prepare', self.machine_cls.PHASE_PREPARE, 'A'))
+
+    def test_failure_audit_exit_phase(self):
+        asyncio.run(self._run_audit_phase(
+            'exit', self.machine_cls.PHASE_EXIT, 'A'))
+
+    def test_failure_audit_enter_phase(self):
+        asyncio.run(self._run_audit_phase(
+            'enter', self.machine_cls.PHASE_ENTER, 'B'))
+
+    def test_failure_audit_transition_prepare(self):
+        async def run():
+            records = []
+            m = self.machine_cls(states=['A', 'B'], initial='A', send_event=True,
+                                 finalize_event=records.append)
+            m.add_transition('go', 'A', 'B', prepare=self.raise_value_error)
+            with self.assertRaises(ValueError):
+                await m.go()
+            self.assertEqual(m.state, 'A')
+            self.assertEqual(len(records), 1)
+            event_data = records[0]
+            self.assertEqual(event_data.phase, self.machine_cls.PHASE_PREPARE)
+            self.assertIsInstance(event_data.error, ValueError)
+            self.assertEqual(event_data.failed_state.name, 'A')
+
+        asyncio.run(run())
+
+    def test_failure_audit_on_exception_attribution(self):
+        async def run():
+            seen = []
+
+            def on_exception(event_data):
+                seen.append((event_data.phase, event_data.state.name,
+                             event_data.failed_state.name, type(event_data.error).__name__))
+
+            m = self.machine_cls(states=['A', 'B'], initial='A', send_event=True,
+                                 on_exception=on_exception)
+            m.add_transition('go', 'A', 'B')
+            m.get_state('B').on_enter.append(self.raise_value_error)
+            finalized = []
+            m.finalize_event.append(lambda event_data: finalized.append(
+                (event_data.phase, event_data.state.name)))
+            self.assertFalse(await m.go())
+            self.assertEqual(m.state, 'B')
+            self.assertEqual(seen, [(self.machine_cls.PHASE_ENTER, 'B', 'B', 'ValueError')])
+            self.assertEqual(finalized, [(self.machine_cls.PHASE_ENTER, 'B')])
+
+        asyncio.run(run())
+
+    def test_failure_audit_success_leaves_no_trail(self):
+        async def run():
+            records = []
+            m = self.machine_cls(states=['A', 'B'], initial='A', send_event=True,
+                                 finalize_event=records.append)
+            m.add_transition('go', 'A', 'B')
+            self.assertTrue(await m.go())
+            self.assertEqual(m.state, 'B')
+            event_data = records[0]
+            self.assertIsNone(event_data.error)
+            self.assertIsNone(event_data.failed_state)
+            self.assertIsNone(event_data.phase)
+            self.assertTrue(event_data.result)
+            self.assertEqual(event_data.state.name, 'B')
 
         asyncio.run(run())
 

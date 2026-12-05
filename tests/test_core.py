@@ -1040,6 +1040,139 @@ class TestTransitions(TestCase):
         with self.assertRaises(ZeroDivisionError):
             m.to_B()
 
+    def _audit_machine(self, failing_phase):
+        """Build a machine whose transition fails in the requested phase.
+
+        Returns (machine, records) where records collects the EventData seen by the
+        finalize_event callback. Exactly one record is expected per failed trigger.
+        """
+        records = []
+
+        def finalize_callback(event_data):
+            records.append(event_data)
+
+        m = self.machine_cls(states=['A', 'B'], initial='A', send_event=True,
+                             finalize_event=finalize_callback)
+        m.add_transition('go', 'A', 'B')
+        if failing_phase == 'prepare':
+            m.prepare_event.append(partial(self.stuff.this_raises, ValueError))
+        elif failing_phase == 'exit':
+            m.get_state('A').on_exit.append(partial(self.stuff.this_raises, ValueError))
+        elif failing_phase == 'enter':
+            m.get_state('B').on_enter.append(partial(self.stuff.this_raises, ValueError))
+        else:  # pragma: no cover
+            raise ValueError("Unknown failure phase %s" % failing_phase)
+        return m, records
+
+    def test_failure_audit_prepare_phase(self):
+        m, records = self._audit_machine('prepare')
+        with self.assertRaises(ValueError):
+            m.go()
+        # the model never leaves the source state
+        self.assertEqual(m.state, 'A')
+        self.assertEqual(len(records), 1)
+        event_data = records[0]
+        self.assertEqual(event_data.phase, Machine.PHASE_PREPARE)
+        self.assertIsInstance(event_data.error, ValueError)
+        self.assertFalse(event_data.result)
+        # event context and visible model state describe the same state
+        self.assertEqual(event_data.state.name, 'A')
+        self.assertEqual(event_data.failed_state.name, 'A')
+        self.assertEqual(event_data.model.state, 'A')
+
+    def test_failure_audit_exit_phase(self):
+        m, records = self._audit_machine('exit')
+        with self.assertRaises(ValueError):
+            m.go()
+        # exit callback raises before set_state, so the model stays in the source state
+        self.assertEqual(m.state, 'A')
+        self.assertEqual(len(records), 1)
+        event_data = records[0]
+        self.assertEqual(event_data.phase, Machine.PHASE_EXIT)
+        self.assertIsInstance(event_data.error, ValueError)
+        self.assertFalse(event_data.result)
+        self.assertEqual(event_data.state.name, 'A')
+        self.assertEqual(event_data.failed_state.name, 'A')
+        self.assertEqual(event_data.model.state, 'A')
+
+    def test_failure_audit_enter_phase(self):
+        m, records = self._audit_machine('enter')
+        with self.assertRaises(ValueError):
+            m.go()
+        # set_state already happened, so the new state is visible despite the failure
+        self.assertEqual(m.state, 'B')
+        self.assertEqual(len(records), 1)
+        event_data = records[0]
+        self.assertEqual(event_data.phase, Machine.PHASE_ENTER)
+        self.assertIsInstance(event_data.error, ValueError)
+        self.assertFalse(event_data.result)
+        # the audit record must be attributed to the actually visible state
+        self.assertEqual(event_data.state.name, 'B')
+        self.assertEqual(event_data.failed_state.name, 'B')
+        self.assertEqual(event_data.model.state, 'B')
+
+    def test_failure_audit_transition_prepare(self):
+        records = []
+        m = self.machine_cls(states=['A', 'B'], initial='A', send_event=True,
+                             finalize_event=records.append)
+        m.add_transition('go', 'A', 'B',
+                         prepare=partial(self.stuff.this_raises, RuntimeError))
+        with self.assertRaises(RuntimeError):
+            m.go()
+        self.assertEqual(m.state, 'A')
+        self.assertEqual(len(records), 1)
+        event_data = records[0]
+        self.assertEqual(event_data.phase, Machine.PHASE_PREPARE)
+        self.assertIsInstance(event_data.error, RuntimeError)
+        self.assertEqual(event_data.failed_state.name, 'A')
+
+    def test_failure_audit_on_exception_attribution(self):
+        seen = []
+
+        def on_exception(event_data):
+            seen.append((event_data.phase, event_data.state.name,
+                         event_data.failed_state.name, type(event_data.error).__name__))
+
+        m = self.machine_cls(states=['A', 'B'], initial='A', send_event=True,
+                             on_exception=on_exception)
+        m.add_transition('go', 'A', 'B')
+        m.get_state('B').on_enter.append(partial(self.stuff.this_raises, ValueError))
+        finalized = []
+        m.finalize_event.append(lambda event_data: finalized.append(
+            (event_data.phase, event_data.state.name)))
+        # with on_exception installed the error is not raised; result stays False
+        self.assertFalse(m.go())
+        self.assertEqual(m.state, 'B')
+        self.assertEqual(seen, [(Machine.PHASE_ENTER, 'B', 'B', 'ValueError')])
+        self.assertEqual(finalized, [(Machine.PHASE_ENTER, 'B')])
+
+    def test_failure_audit_success_leaves_no_trail(self):
+        records = []
+        m = self.machine_cls(states=['A', 'B'], initial='A', send_event=True,
+                             finalize_event=records.append)
+        m.add_transition('go', 'A', 'B')
+        self.assertTrue(m.go())
+        self.assertEqual(m.state, 'B')
+        event_data = records[0]
+        self.assertIsNone(event_data.error)
+        self.assertIsNone(event_data.failed_state)
+        self.assertIsNone(event_data.phase)
+        self.assertTrue(event_data.result)
+        self.assertEqual(event_data.state.name, 'B')
+
+    def test_failure_audit_condition_fail_is_not_error(self):
+        records = []
+        m = self.machine_cls(states=['A', 'B'], initial='A', send_event=True,
+                             finalize_event=records.append)
+        m.add_transition('go', 'A', 'B', conditions=lambda *args, **kwargs: False)
+        self.assertFalse(m.go())
+        self.assertEqual(m.state, 'A')
+        event_data = records[0]
+        self.assertIsNone(event_data.error)
+        self.assertIsNone(event_data.failed_state)
+        self.assertIsNone(event_data.phase)
+        self.assertFalse(event_data.result)
+
     def test_prep_ordered_arg(self):
         self.assertTrue(len(_prep_ordered_arg(3, None)) == 3)
         self.assertTrue(all(a is None for a in _prep_ordered_arg(3, None)))

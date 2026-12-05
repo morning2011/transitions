@@ -916,6 +916,24 @@ print(lump.state)
 # >>> initial
 ```
 
+When an exception is raised, the `EventData` passed to `on_exception` and `finalize_event` callbacks
+additionally carries audit information about where the failure happened and which state is actually
+visible on the model:
+
+* `event_data.phase` identifies the lifecycle phase that failed. It is one of the machine constants
+  `Machine.PHASE_PREPARE` (machine/transition preparation callbacks and condition checks),
+  `Machine.PHASE_EXIT` (leaving the source state) or `Machine.PHASE_ENTER` (entering the destination
+  state). The value is kept when an exception is raised so a finalize callback can attribute the
+  failure precisely; it is `None` for a finished event and for non-exceptional condition failures.
+* `event_data.failed_state` is the state visible on the model at the moment of the failure.
+  `event_data.state` is reconciled to the very same state so that audit and finalize callbacks always
+  observe `state`, `failed_state` and the model's state consistently. In particular, a failure during
+  `on_enter` leaves the model in the destination state and the audit record is attributed to that
+  destination rather than the original source.
+* Exactly one `finalize_event` record is produced per triggered event, carrying `result=False` and the
+  captured `error` when a phase failed. A successful transition leaves `error`, `failed_state` and
+  `phase` unset and `result=True`.
+
 Sometimes things just don't work out as intended and we need to handle exceptions and clean up the mess to keep things going.
 We can pass callbacks to `on_exception` to do this:
 

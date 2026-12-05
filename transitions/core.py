@@ -262,33 +262,44 @@ class Transition(object):
         Returns: boolean indicating whether the transition was
             successfully executed (True if successful, False if not).
         """
+        machine = event_data.machine
         _LOGGER.debug("%sInitiating transition from state %s to state %s...",
-                      event_data.machine.name, self.source, self.dest)
+                      machine.name, self.source, self.dest)
 
-        event_data.machine.callbacks(self.prepare, event_data)
-        _LOGGER.debug("%sExecuted callbacks before conditions.", event_data.machine.name)
+        event_data.phase = machine.PHASE_PREPARE
+        machine.callbacks(self.prepare, event_data)
+        _LOGGER.debug("%sExecuted callbacks before conditions.", machine.name)
 
         if not self._eval_conditions(event_data):
+            event_data.phase = None
             return False
 
-        event_data.machine.callbacks(itertools.chain(event_data.machine.before_state_change, self.before), event_data)
-        _LOGGER.debug("%sExecuted callback before transition.", event_data.machine.name)
+        # 'before' callbacks still belong to the prepare phase: no state has been left yet
+        # and a failure here keeps the model in the source state.
+        machine.callbacks(itertools.chain(machine.before_state_change, self.before), event_data)
+        _LOGGER.debug("%sExecuted callback before transition.", machine.name)
 
         if self.dest is not None:  # if self.dest is None this is an internal transition with no actual state change
             self._change_state(event_data)
 
-        event_data.machine.callbacks(itertools.chain(self.after, event_data.machine.after_state_change), event_data)
-        _LOGGER.debug("%sExecuted callback after transition.", event_data.machine.name)
+        # At this point the new state is visible; 'after' failures are attributed to the
+        # enter phase since the model has already entered the destination state.
+        machine.callbacks(itertools.chain(self.after, machine.after_state_change), event_data)
+        _LOGGER.debug("%sExecuted callback after transition.", machine.name)
+        event_data.phase = None
         return True
 
     def _change_state(self, event_data):
-        event_data.machine.get_state(self.source).exit(event_data)
-        event_data.machine.set_state(self.dest, event_data.model)
-        event_data.update(getattr(event_data.model, event_data.machine.model_attribute))
-        dest = event_data.machine.get_state(self.dest)
+        machine = event_data.machine
+        event_data.phase = machine.PHASE_EXIT
+        machine.get_state(self.source).exit(event_data)
+        machine.set_state(self.dest, event_data.model)
+        event_data.update(getattr(event_data.model, machine.model_attribute))
+        dest = machine.get_state(self.dest)
+        event_data.phase = machine.PHASE_ENTER
         dest.enter(event_data)
         if dest.final:
-            event_data.machine.callbacks(event_data.machine.on_final, event_data)
+            machine.callbacks(machine.on_final, event_data)
 
     def add_callback(self, trigger, func):
         """Add a new before, after, or prepare callback.
@@ -320,6 +331,14 @@ class EventData(object):
         transition (Transition): Currently active transition. Will be assigned during triggering.
         error (Exception): In case a triggered event causes an Error, it is assigned here and passed on.
         result (bool): True in case a transition has been successful, False otherwise.
+        phase (str): The lifecycle phase the event is currently in. One of
+            ``Machine.PHASE_PREPARE``, ``Machine.PHASE_EXIT`` or ``Machine.PHASE_ENTER`` while
+            the corresponding phase is processed, and ``None`` before/afterwards. When an
+            exception is raised, this keeps the value of the phase that failed so that
+            audit callbacks can attribute the failure precisely.
+        failed_state (State): The state visible on the model when processing failed. This is
+            populated whenever an exception is captured so that ``state`` and the model's
+            actual state always describe the same situation in audit/finalize callbacks.
     """
 
     def __init__(self, state, event, machine, model, args, kwargs):
@@ -343,6 +362,8 @@ class EventData(object):
         self.transition = None
         self.error = None
         self.result = False
+        self.phase = None
+        self.failed_state = None
 
     def update(self, state):
         """Updates the EventData object with the passed state.
@@ -420,6 +441,12 @@ class Event(object):
                 self._process(event_data)
         except BaseException as err:  # pylint: disable=broad-except; Exception will be handled elsewhere
             event_data.error = err
+            # Reconcile the audit context with the state actually visible on the model so that
+            # on_exception/finalize callbacks observe the same state the model is left in.
+            # event_data.phase still identifies the phase that failed (prepare, exit or enter).
+            event_data.failed_state = self._snapshot_model_state(event_data)
+            if event_data.failed_state is not None:
+                event_data.state = event_data.failed_state
             if self.machine.on_exception:
                 self.machine.callbacks(self.machine.on_exception, event_data)
             else:
@@ -435,7 +462,21 @@ class Event(object):
                               str(err))
         return event_data.result
 
+    @staticmethod
+    def _snapshot_model_state(event_data):
+        """Return the State currently visible on the model without raising.
+
+        Falls back to ``None`` when the model's state cannot be resolved (e.g. because the
+        failure occurred before a state was assigned) so exception propagation is never
+        shadowed by the audit bookkeeping.
+        """
+        try:
+            return event_data.machine.get_model_state(event_data.model)
+        except BaseException:  # pylint: disable=broad-except; audit must not mask the original error
+            return None
+
     def _process(self, event_data):
+        event_data.phase = self.machine.PHASE_PREPARE
         self.machine.callbacks(self.machine.prepare_event, event_data)
         _LOGGER.debug("%sExecuted machine preparation callbacks before conditions.", self.machine.name)
         for trans in self.transitions[event_data.state.name]:
@@ -443,6 +484,7 @@ class Event(object):
             if trans.execute(event_data):
                 event_data.result = True
                 break
+        event_data.phase = None
 
     def _is_valid_source(self, state):
         if state.name not in self.transitions:
@@ -506,6 +548,11 @@ class Machine(object):
     transition_cls = Transition
     event_cls = Event
     self_literal = 'self'
+
+    # lifecycle phases of an event used to attribute failures in audit/finalize callbacks
+    PHASE_PREPARE = 'prepare'  # machine/transition preparation callbacks and condition checks
+    PHASE_EXIT = 'exit'  # leaving the source state
+    PHASE_ENTER = 'enter'  # entering the destination state
 
     def __init__(self, model=self_literal, states=None, initial='initial', transitions=None,
                  send_event=False, auto_transitions=True,
