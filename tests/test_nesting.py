@@ -12,6 +12,7 @@ from functools import partial
 
 from transitions.extensions.nesting import NestedState, HierarchicalMachine
 from transitions.extensions import HierarchicalGraphMachine
+from transitions.core import MachineError
 
 from unittest import skipIf
 from .test_core import TestTransitions, TestCase, TYPE_CHECKING
@@ -762,6 +763,293 @@ class TestNestedTransitions(TestTransitions):
         self.assertEqual(1, final_mock_Z.call_count)
         self.assertEqual(1, final_mock_B.call_count)
         self.assertEqual(1, final_mock_machine.call_count)
+
+
+class TestNestedGuardDelegation(TestCase):
+    """Guard evaluation and event delegation when a trigger ("send back" in an
+    approval workflow) is declared on a nested state and/or one of its parents.
+
+    The machine used here models an approval flow where ``A`` is an approval
+    composite state containing nested substates (``A_1`` and, where stated,
+    ``A_1_x``) and ``B`` is the state reached after a successful send back.
+    Every test records three pieces of evidence:
+      * the order in which guards are evaluated (``self.guard_calls`` stores
+        ``(scope, source_name)`` tuples),
+      * the hierarchy levels actually exited/entered (via ``on_exit``/``on_enter``
+        callbacks in ``self.exited``/``self.entered``),
+      * the final model state and the boolean returned by the trigger.
+    """
+
+    def setUp(self):
+        self.machine_cls = HierarchicalMachine
+        self.guard_calls = []
+        self.exited = []
+        self.entered = []
+
+    def _make_machine(self, states, transitions, initial):
+        """Build a machine acting as its own model with send_event enabled so
+        guards and state callbacks all receive an EventData instance."""
+        machine = self.machine_cls(states=states, transitions=transitions,
+                                   initial=initial, send_event=True)
+        return machine
+
+    def _guard(self, scope, accepted):
+        """Return a guard that records where it was evaluated and whether it
+        accepted the transition."""
+        def guard(event_data):
+            # NestedEventData exposes source_name; the plain EventData used by
+            # the may_* capability check only carries the resolved state
+            source_name = getattr(event_data, 'source_name', None) or event_data.state.name
+            self.guard_calls.append((scope, source_name))
+            return accepted
+        return guard
+
+    def _record_exits(self, machine, state_names):
+        for state_name in state_names:
+            machine.on_exit(state_name,
+                            lambda event_data, name=state_name: self.exited.append(name))
+
+    def _record_enters(self, machine, state_names):
+        for state_name in state_names:
+            machine.on_enter(state_name,
+                             lambda event_data, name=state_name: self.entered.append(name))
+
+    def test_guard_passes_in_nested_state(self):
+        """When the child guard passes the child edge wins: only the child
+        level is exited, the parent is never evaluated and never exited."""
+        states = ['B', {'name': 'A', 'children': ['1', '2'], 'initial': '1'}]
+        transitions = [
+            {'trigger': 'send_back', 'source': 'A_1', 'dest': 'A_2',
+             'conditions': self._guard('child', True)},
+            {'trigger': 'send_back', 'source': 'A', 'dest': 'B',
+             'conditions': self._guard('parent', True)},
+        ]
+        machine = self._make_machine(states, transitions, initial='A_1')
+        self._record_exits(machine, ['A_1', 'A'])
+
+        self.assertTrue(machine.send_back())
+
+        # the child guard is the only one evaluated and it accepts immediately
+        self.assertEqual(self.guard_calls, [('child', 'A_1')])
+        # only the nested state is exited; the parent composite stays active
+        self.assertEqual(self.exited, ['A_1'])
+        self.assertEqual(machine.state, 'A_2')
+        self.assertTrue(machine.is_A_2())
+
+    def test_local_action_rejected_delegates_to_parent(self):
+        """A rejected local (child) edge must not end processing: the event is
+        delegated up the scope chain and the parent edge is evaluated next."""
+        states = ['B', {'name': 'A', 'children': ['1', '2'], 'initial': '1'}]
+        transitions = [
+            {'trigger': 'send_back', 'source': 'A_1', 'dest': 'A_2',
+             'conditions': self._guard('child', False)},
+            {'trigger': 'send_back', 'source': 'A', 'dest': 'B',
+             'conditions': self._guard('parent', True)},
+        ]
+        machine = self._make_machine(states, transitions, initial='A_1')
+        self._record_exits(machine, ['A_1', 'A'])
+        self._record_enters(machine, ['B'])
+
+        self.assertTrue(machine.send_back())
+
+        # child first (rejected), parent second (accepted)
+        self.assertEqual(self.guard_calls, [('child', 'A_1'), ('parent', 'A')])
+        # taking the parent edge exits every level from the leaf up to the parent
+        self.assertEqual(self.exited, ['A_1', 'A'])
+        self.assertEqual(self.entered, ['B'])
+        self.assertEqual(machine.state, 'B')
+
+    def test_delegation_exits_every_level_of_deep_nesting(self):
+        """With three active levels (A/1/x), delegation to the root parent must
+        exit leaf, intermediate and parent states in that exact order."""
+        states = ['B', {'name': 'A', 'initial': '1', 'children': [
+            {'name': '1', 'initial': 'x', 'children': ['x', 'y']}, '2']}]
+        transitions = [
+            {'trigger': 'send_back', 'source': 'A_1_x', 'dest': 'A_1_y',
+             'conditions': self._guard('leaf', False)},
+            {'trigger': 'send_back', 'source': 'A', 'dest': 'B',
+             'conditions': self._guard('root', True)},
+        ]
+        machine = self._make_machine(states, transitions, initial='A_1_x')
+        self._record_exits(machine, ['A_1_x', 'A_1', 'A'])
+        self._record_enters(machine, ['B'])
+
+        self.assertTrue(machine.send_back())
+
+        # deepest scope is consulted before the root scope
+        self.assertEqual(self.guard_calls, [('leaf', 'A_1_x'), ('root', 'A')])
+        self.assertEqual(self.exited, ['A_1_x', 'A_1', 'A'])
+        self.assertEqual(self.entered, ['B'])
+        self.assertEqual(machine.state, 'B')
+
+    def test_all_guards_rejected_keeps_state_and_returns_false(self):
+        """When the event is known on both scopes but every guard rejects it,
+        no level is exited, the state is unchanged and the trigger returns False
+        (a guarded-away transition is a valid but unsuccessful event)."""
+        states = ['B', {'name': 'A', 'children': ['1', '2'], 'initial': '1'}]
+        transitions = [
+            {'trigger': 'send_back', 'source': 'A_1', 'dest': 'A_2',
+             'conditions': self._guard('child', False)},
+            {'trigger': 'send_back', 'source': 'A', 'dest': 'B',
+             'conditions': self._guard('parent', False)},
+        ]
+        machine = self._make_machine(states, transitions, initial='A_1')
+        self._record_exits(machine, ['A_1', 'A'])
+
+        self.assertFalse(machine.send_back())
+
+        # both scopes were consulted, deepest first
+        self.assertEqual(self.guard_calls, [('child', 'A_1'), ('parent', 'A')])
+        self.assertEqual(self.exited, [])
+        self.assertEqual(machine.state, 'A_1')
+        # the guard outcome is also visible through the may_* helper; note that
+        # the capability check walks scopes with scope-relative state names, so
+        # its recorded call trace differs from the real trigger above
+        self.assertFalse(machine.may_send_back())
+
+    def test_multiple_child_edges_evaluated_before_parent(self):
+        """All edges declared on the child state are evaluated in declaration
+        order before the parent scope is consulted."""
+        states = ['B', {'name': 'A', 'children': ['1', '2'], 'initial': '1'}]
+        transitions = [
+            {'trigger': 'send_back', 'source': 'A_1', 'dest': 'A_2',
+             'conditions': self._guard('child_first', False)},
+            {'trigger': 'send_back', 'source': 'A_1', 'dest': 'B',
+             'conditions': self._guard('child_second', False)},
+            {'trigger': 'send_back', 'source': 'A', 'dest': 'B',
+             'conditions': self._guard('parent', True)},
+        ]
+        machine = self._make_machine(states, transitions, initial='A_1')
+
+        self.assertTrue(machine.send_back())
+
+        self.assertEqual(self.guard_calls, [
+            ('child_first', 'A_1'),
+            ('child_second', 'A_1'),
+            ('parent', 'A'),
+        ])
+        self.assertEqual(machine.state, 'B')
+
+    def test_event_declared_on_parent_only(self):
+        """If only the parent declares the action, the child scope has no edge
+        and the parent's guard is evaluated directly without any child guard."""
+        states = ['B', {'name': 'A', 'children': ['1', '2'], 'initial': '1'}]
+        transitions = [
+            {'trigger': 'send_back', 'source': 'A', 'dest': 'B',
+             'conditions': self._guard('parent', True)},
+        ]
+        machine = self._make_machine(states, transitions, initial='A_1')
+        self._record_exits(machine, ['A_1', 'A'])
+
+        self.assertTrue(machine.send_back())
+
+        self.assertEqual(self.guard_calls, [('parent', 'A')])
+        self.assertEqual(self.exited, ['A_1', 'A'])
+        self.assertEqual(machine.state, 'B')
+
+    def test_parent_only_event_rejected_returns_false(self):
+        """A parent-only action whose guard rejects returns False without any
+        state change and without raising (the event itself is known)."""
+        states = ['B', {'name': 'A', 'children': ['1', '2'], 'initial': '1'}]
+        transitions = [
+            {'trigger': 'send_back', 'source': 'A', 'dest': 'B',
+             'conditions': self._guard('parent', False)},
+        ]
+        machine = self._make_machine(states, transitions, initial='A_1')
+        self._record_exits(machine, ['A_1', 'A'])
+
+        self.assertFalse(machine.send_back())
+        self.assertEqual(self.guard_calls, [('parent', 'A')])
+        self.assertEqual(self.exited, [])
+        self.assertEqual(machine.state, 'A_1')
+
+    def test_child_only_event_rejected_parent_without_edge_returns_false(self):
+        """Error outcome, first variant: the action is declared solely on the
+        nested state and its guard rejects it. The parent scope knows no usable
+        edge for the trigger, so delegation finds nothing; the event is still a
+        known event and the trigger therefore short-circuits to False instead
+        of raising MachineError."""
+        states = ['B', {'name': 'A', 'children': ['1', '2'], 'initial': '1'}]
+        transitions = [
+            {'trigger': 'send_back', 'source': 'A_1', 'dest': 'A_2',
+             'conditions': self._guard('child', False)},
+        ]
+        machine = self._make_machine(states, transitions, initial='A_1')
+        self._record_exits(machine, ['A_1', 'A'])
+
+        # the parent scope genuinely has no edge for this trigger
+        self.assertNotIn('send_back', machine.states['A'].events)
+        self.assertFalse(machine.send_back())
+
+        # only the child guard ran; nothing was exited and the state is kept
+        self.assertEqual(self.guard_calls, [('child', 'A_1')])
+        self.assertEqual(self.exited, [])
+        self.assertEqual(machine.state, 'A_1')
+
+    def test_event_without_any_edge_raises_machine_error(self):
+        """Error outcome, second variant: an event known elsewhere in the
+        machine but with no usable edge on the active scope chain raises a
+        MachineError (the event name is valid, the current state is not)."""
+        states = ['B', {'name': 'A', 'children': ['1', '2'], 'initial': '1'}]
+        transitions = [
+            # the only edge leaves from B, never from the active A branch
+            {'trigger': 'send_back', 'source': 'B', 'dest': 'A'},
+        ]
+        machine = self._make_machine(states, transitions, initial='A_1')
+        self._record_exits(machine, ['A_1', 'A'])
+
+        self.assertTrue(machine.has_trigger('send_back'))
+        with self.assertRaises(MachineError):
+            machine.send_back()
+
+        # no guard existed on the active chain and no level was exited
+        self.assertEqual(self.guard_calls, [])
+        self.assertEqual(self.exited, [])
+        self.assertEqual(machine.state, 'A_1')
+
+    def test_unknown_event_raises_attribute_error(self):
+        """An event name that is not declared anywhere is an AttributeError,
+        distinct from the MachineError raised for a known but unusable event."""
+        states = ['B', {'name': 'A', 'children': ['1', '2'], 'initial': '1'}]
+        machine = self._make_machine(states, [], initial='A_1')
+
+        self.assertFalse(machine.has_trigger('never_declared'))
+        with self.assertRaises(AttributeError):
+            machine.never_declared()
+        self.assertEqual(machine.state, 'A_1')
+
+    def test_missing_edge_error_suppressed_by_ignore_invalid_triggers(self):
+        """With ignore_invalid_triggers enabled, the missing-edge MachineError
+        outcome is downgraded to a warning plus a False result and the model
+        remains in its original state. Both the machine-level default and an
+        explicit flag on the active leaf state are exercised."""
+        states = ['B', {'name': 'A', 'children': [
+            {'name': '1', 'children': ['x', 'y'], 'initial': 'x'}, '2'],
+            'initial': '1'}]
+        transitions = [
+            # the only edge leaves from B, so the active A branch has no edge
+            {'trigger': 'send_back', 'source': 'B', 'dest': 'A'},
+        ]
+
+        machine = self.machine_cls(states=states, transitions=transitions,
+                                   initial='A_1_x', send_event=True,
+                                   ignore_invalid_triggers=True)
+        self.assertFalse(machine.send_back())
+        self.assertEqual(machine.state, 'A_1_x')
+
+        # the same suppression works when the flag is carried by the leaf
+        # state object itself instead of being inherited from the machine
+        leaf_x = NestedState('x', ignore_invalid_triggers=True)
+        leaf_y = NestedState('y')
+        nested_one = NestedState('1', initial='x')
+        nested_one.add_substates([leaf_x, leaf_y])
+        nested_a = NestedState('A', initial='1')
+        nested_a.add_substates([nested_one, NestedState('2')])
+        machine2 = self.machine_cls(states=[NestedState('B'), nested_a],
+                                    transitions=transitions,
+                                    initial='A_1_x', send_event=True)
+        self.assertFalse(machine2.send_back())
+        self.assertEqual(machine2.state, 'A_1_x')
 
 
 class TestSeparatorsBase(TestCase):
