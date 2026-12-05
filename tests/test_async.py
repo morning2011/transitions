@@ -467,6 +467,220 @@ class TestAsync(TestTransitions):
                 await machine.to_B()
         asyncio.run(run())
 
+    def test_async_timeout_reenter_attribution(self):
+        # A timeout state exits early and is re-entered while the previous round's
+        # shielded timeout callback is still running. Controllable events gate the
+        # two rounds so timeout attribution, cleanup and re-entry state are deterministic.
+
+        @add_state_features(AsyncTimeout)
+        class TimeoutMachine(self.machine_cls):  # type: ignore
+            pass
+
+        async def run():
+            old_started = asyncio.Event()
+            release_old = asyncio.Event()
+            old_finished = asyncio.Event()
+            old_error_handled = asyncio.Event()
+            new_started = asyncio.Event()
+            release_new = asyncio.Event()
+            new_finished = asyncio.Event()
+            rounds = []
+            timeout_errors = []
+
+            async def old_timeout(event_data):
+                rounds.append("old")
+                old_started.set()
+                await release_old.wait()
+                old_finished.set()
+                raise RuntimeError("old-round timeout failed")
+
+            async def new_timeout(event_data):
+                rounds.append("new")
+                new_started.set()
+                await release_new.wait()
+                await machine.finish_round()
+                new_finished.set()
+
+            async def handle_timeout_error(event_data):
+                timeout_errors.append(event_data.error)
+                old_error_handled.set()
+
+            machine = TimeoutMachine(
+                states=["A",
+                        {"name": "B", "timeout": 0.05, "on_timeout": [old_timeout]},
+                        "C"],
+                transitions=[
+                    {"trigger": "finish_round", "source": "B", "dest": "C"},
+                ],
+                initial="A",
+                send_event=True,
+                on_exception=handle_timeout_error,
+            )
+            timeout_state = machine.get_state("B")
+            model_id = id(machine)
+
+            # Round 1: entering B arms the first timer; it fires and its callback
+            # blocks on the old-round gate (the timer task itself is still alive
+            # while it awaits the shielded callback).
+            await machine.to_B()
+            old_timer = timeout_state.runner[model_id]
+            self.assertFalse(old_timer.done())
+            await asyncio.wait_for(old_started.wait(), timeout=5)
+
+            # Early exit from B while the old timeout callback is still running.
+            await machine.to_A()
+            old_timer_settled = asyncio.Event()
+            old_timer.add_done_callback(lambda _task: old_timer_settled.set())
+            await asyncio.wait_for(old_timer_settled.wait(), timeout=5)
+            # Cleanup: the early exit cancelled the round-1 timer task.
+            self.assertTrue(old_timer.done())
+            self.assertTrue(old_timer.cancelled())
+            self.assertEqual(machine.state, "A")
+
+            # Re-enter B: a fresh round-2 timer is armed and replaces the runner slot.
+            timeout_state.on_timeout = [new_timeout]
+            await machine.to_B()
+            new_timer = timeout_state.runner[model_id]
+            self.assertIsNot(new_timer, old_timer)
+            self.assertFalse(new_timer.done())
+            self.assertTrue(machine.is_B())
+            self.assertEqual(timeout_state._timeout_rounds[model_id], 2)
+
+            # The new round's timer fires and its callback parks on the new gate.
+            await asyncio.wait_for(new_started.wait(), timeout=5)
+            self.assertFalse(new_finished.is_set())
+
+            # Now let the OLD round fail while the new round is still active.
+            release_old.set()
+            await asyncio.wait_for(old_finished.wait(), timeout=5)
+            await asyncio.wait_for(old_error_handled.wait(), timeout=5)
+            # The exception is attributed to the old round and routed to on_exception.
+            self.assertEqual(len(timeout_errors), 1)
+            self.assertIsInstance(timeout_errors[0], RuntimeError)
+            self.assertEqual(str(timeout_errors[0]), "old-round timeout failed")
+
+            # The old round's failure must not cancel the new timer or its callback.
+            self.assertFalse(new_timer.done())
+            self.assertFalse(new_finished.is_set())
+            self.assertEqual(rounds, ["old", "new"])
+
+            # Releasing the new round lets it perform its own timeout transition.
+            release_new.set()
+            await asyncio.wait_for(new_finished.wait(), timeout=5)
+            self.assertTrue(machine.is_C())
+            self.assertEqual(rounds, ["old", "new"])
+
+        asyncio.run(run())
+
+    def test_async_timeout_stale_error_does_not_cancel_new_round(self):
+        # Regression for a stale timeout round: when the old callback raises and the
+        # machine's on_exception handler raises as well, AsyncTimeout used to call
+        # machine-wide cancel_running_transitions from the detached old-round task.
+        # With a new round already re-entered and its transition in flight, that
+        # cancelled the new round's task. The stale round's error handling must be
+        # generation-scoped and leave the new round's transition untouched.
+
+        @add_state_features(AsyncTimeout)
+        class TimeoutMachine(self.machine_cls):  # type: ignore
+            pass
+
+        async def run():
+            old_started = asyncio.Event()
+            release_old = asyncio.Event()
+            old_failed = asyncio.Event()
+            old_error_handler_entered = asyncio.Event()
+            new_started = asyncio.Event()
+            new_transition_waiting = asyncio.Event()
+            release_new_transition = asyncio.Event()
+            new_completed = asyncio.Event()
+            gated_before_tasks = []
+            exception_names = []
+
+            async def old_timeout(event_data):
+                old_started.set()
+                await release_old.wait()
+                old_failed.set()
+                raise RuntimeError("old-round timeout failure")
+
+            async def new_timeout(event_data):
+                new_started.set()
+                await machine.complete_new()
+                new_completed.set()
+
+            async def gated_before(event_data):
+                gated_before_tasks.append(asyncio.current_task())
+                new_transition_waiting.set()
+                await release_new_transition.wait()
+
+            async def failing_on_exception(event_data):
+                exception_names.append(type(event_data.error).__name__)
+                old_error_handler_entered.set()
+                raise RuntimeError("on_exception handler failure")
+
+            machine = TimeoutMachine(
+                states=["A",
+                        {"name": "B", "timeout": 0.05, "on_timeout": [old_timeout]},
+                        "C"],
+                transitions=[
+                    {"trigger": "complete_new", "source": "B", "dest": "C",
+                     "before": [gated_before]},
+                ],
+                initial="A",
+                send_event=True,
+                on_exception=failing_on_exception,
+            )
+            timeout_state = machine.get_state("B")
+            model_id = id(machine)
+
+            # Round 1 fires and its callback blocks before raising.
+            await machine.to_B()
+            old_timer = timeout_state.runner[model_id]
+            await asyncio.wait_for(old_started.wait(), timeout=5)
+
+            # Early exit cleans up the old timer, then B is re-entered as round 2.
+            await machine.to_A()
+            old_timer_settled = asyncio.Event()
+            old_timer.add_done_callback(lambda _task: old_timer_settled.set())
+            await asyncio.wait_for(old_timer_settled.wait(), timeout=5)
+            self.assertTrue(old_timer.cancelled())
+
+            timeout_state.on_timeout = [new_timeout]
+            await machine.to_B()
+            new_timer = timeout_state.runner[model_id]
+            self.assertIsNot(new_timer, old_timer)
+            self.assertTrue(machine.is_B())
+
+            # The new round times out and its B->C transition is parked in 'before'.
+            await asyncio.wait_for(new_started.wait(), timeout=5)
+            await asyncio.wait_for(new_transition_waiting.wait(), timeout=5)
+            self.assertEqual(len(gated_before_tasks), 1)
+            new_before_task = gated_before_tasks[0]
+            self.assertFalse(new_before_task.done())
+
+            # Trigger the old round's double-exception path while the new transition
+            # is tracked and suspended.
+            release_old.set()
+            await asyncio.wait_for(old_failed.wait(), timeout=5)
+            await asyncio.wait_for(old_error_handler_entered.wait(), timeout=5)
+            for _ in range(10):
+                await asyncio.sleep(0)
+
+            # Only the old RuntimeError reached on_exception; the new transition's
+            # task and its gated before callback were not cancelled.
+            self.assertEqual(exception_names, ["RuntimeError"])
+            self.assertFalse(new_before_task.done())
+            self.assertFalse(new_before_task.cancelled())
+            self.assertFalse(new_timer.cancelled())
+            self.assertTrue(machine.is_B())
+
+            # The new round's transition can now proceed and reaches C.
+            release_new_transition.set()
+            await asyncio.wait_for(new_completed.wait(), timeout=5)
+            self.assertTrue(machine.is_C())
+            self.assertFalse(new_before_task.cancelled())
+
+        asyncio.run(run())
+
     def test_callback_order(self):
         finished = []
 

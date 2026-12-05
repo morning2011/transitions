@@ -656,6 +656,11 @@ class AsyncTimeout(AsyncState):
         else:
             self.on_timeout = kwargs.pop("on_timeout", None)
         self.runner = {}
+        # Keeps the generation (round number) of the most recent timer started for
+        # each model. A timeout callback of a previous round may still be running
+        # (it is shielded) after the state was exited and re-entered; the captured
+        # generation lets stale rounds tell themselves apart from the current one.
+        self._timeout_rounds = {}
         super().__init__(*args, **kwargs)
 
     async def enter(self, event_data):
@@ -668,7 +673,10 @@ class AsyncTimeout(AsyncState):
             event_data (EventData): events representing the currently processed event.
         """
         if self.timeout > 0:
-            self.runner[id(event_data.model)] = self.create_timer(event_data)
+            model_id = id(event_data.model)
+            generation = self._timeout_rounds.get(model_id, 0) + 1
+            self._timeout_rounds[model_id] = generation
+            self.runner[model_id] = self.create_timer(event_data, generation)
         await super().enter(event_data)
 
     async def exit(self, event_data):
@@ -687,21 +695,25 @@ class AsyncTimeout(AsyncState):
             timer_task.cancel()
         await super().exit(event_data)
 
-    def create_timer(self, event_data):
+    def create_timer(self, event_data, generation=0):
         """
         Creates and returns a running timer. Shields self._process_timeout to prevent cancellation when
         transitioning away from the current state (which cancels the timer) while processing timeout callbacks.
         Args:
             event_data (EventData): Data representing the currently processed event.
+            generation (int): Round number of this timer relative to previous entries of the same
+                state and model. It is used to attribute a possibly still running timeout callback
+                to its timer round after the state has been exited and re-entered.
 
         Returns (cancellable): A running timer with a cancel method
         """
         async def _timeout():
             await asyncio.sleep(self.timeout)
-            await asyncio.shield(self._process_timeout(event_data))
+            await asyncio.shield(self._process_timeout(event_data, generation))
         return asyncio.create_task(_timeout())
 
-    async def _process_timeout(self, event_data):
+    async def _process_timeout(self, event_data, generation=0):
+        model_id = id(event_data.model)
         _LOGGER.debug("%sTimeout state %s. Processing callbacks...", event_data.machine.name, self.name)
         event_data = AsyncEventData(event_data.state, AsyncEvent("timeout", event_data.machine),
                                     event_data.machine, event_data.model, args=tuple(), kwargs={})
@@ -720,7 +732,11 @@ class AsyncTimeout(AsyncState):
             except BaseException as err2:
                 _LOGGER.error("%sHandling timeout exception '%s' caused another exception: %s. "
                               "Cancel running transitions...", event_data.machine.name, repr(err), repr(err2))
-                await event_data.machine.cancel_running_transitions(event_data.model)
+                # A previous round's shielded timeout callback can still be running when the
+                # state is exited and re-entered. Such a stale round must not cancel the tasks
+                # of the current (new) round; only the generation that owns the active timer may.
+                if self._timeout_rounds.get(model_id) == generation:
+                    await event_data.machine.cancel_running_transitions(event_data.model)
         finally:
             AsyncMachine.current_context.reset(token)
         _LOGGER.info("%sTimeout state %s processed.", event_data.machine.name, self.name)
