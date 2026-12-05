@@ -26,6 +26,29 @@ if TYPE_CHECKING:
     from transitions.extensions.asyncio import AsyncTransitionConfig
 
 
+class QueueWorker:
+    """A model that records callback execution order, blocks 'start' on a gate and raises in 'boom'."""
+
+    def __init__(self, name, log, entered, gate):
+        self.name = name
+        self.log = log
+        self.entered = entered
+        self.gate = gate
+
+    async def on_start(self):
+        self.log.append(('enter', self.name))
+        self.entered.set()
+        await self.gate.wait()
+        self.log.append(('start', self.name))
+
+    async def on_boom(self):
+        self.log.append(('boom', self.name))
+        raise ValueError("Worker %s failed" % self.name)
+
+    def on_finish(self):
+        self.log.append(('finish', self.name))
+
+
 @skipIf(asyncio is None, "AsyncMachine requires asyncio and contextvars suppport")
 class TestAsync(TestTransitions):
 
@@ -301,6 +324,81 @@ class TestAsync(TestTransitions):
             await asyncio.sleep(0.05)  # give m2 events time to finish
             self.assertTrue(m1.is_B())
             self.assertTrue(m2.is_A())
+        asyncio.run(run())
+
+    def test_model_queue_exception_isolation(self):
+        # queued='model': an exception must clear only the failing model's own queue.
+        # Events already queued by the other model are executed to completion in FIFO order.
+        async def run():
+            log = []
+            gate = asyncio.Event()
+            m1 = QueueWorker('m1', log, asyncio.Event(), gate)
+            m2 = QueueWorker('m2', log, asyncio.Event(), gate)
+            machine = self.machine_cls(model=[m1, m2], states=['A', 'B', 'C'], initial='A', queued='model')
+            machine.add_transition('start', 'A', 'B', before='on_start')
+            machine.add_transition('boom', 'B', 'C', before='on_boom')
+            machine.add_transition('finish', 'B', 'C', after='on_finish')
+
+            # both workers block inside their 'start' transition
+            task1 = asyncio.ensure_future(m1.start())
+            task2 = asyncio.ensure_future(m2.start())
+            await asyncio.gather(m1.entered.wait(), m2.entered.wait())
+            # enqueueing further events returns immediately without raising
+            self.assertTrue(await m1.boom())
+            self.assertTrue(await m1.finish())
+            self.assertTrue(await m2.finish())
+            gate.set()
+            # the exception propagates to the task that drains m1's queue
+            with self.assertRaises(ValueError):
+                await task1
+            # m2's queued events are not cancelled by m1's failure
+            self.assertTrue(await task2)
+
+            # m1: 'boom' raised before the state change; the queued 'finish' was discarded
+            self.assertTrue(m1.is_B())
+            self.assertEqual([('enter', 'm1'), ('start', 'm1'), ('boom', 'm1')],
+                             [entry for entry in log if entry[1] == 'm1'])
+            self.assertEqual(0, len(machine._transition_queue_dict[id(m1)]))
+            # m2: all queued events ran in FIFO order and its queue drained normally
+            self.assertTrue(m2.is_C())
+            self.assertEqual([('enter', 'm2'), ('start', 'm2'), ('finish', 'm2')],
+                             [entry for entry in log if entry[1] == 'm2'])
+            self.assertEqual(0, len(machine._transition_queue_dict[id(m2)]))
+        asyncio.run(run())
+
+    def test_shared_queue_exception_scope(self):
+        # queued=True: all models share a single queue. An exception clears the shared queue,
+        # which also discards events the other model has queued but not yet started.
+        async def run():
+            log = []
+            gate = asyncio.Event()
+            m1 = QueueWorker('m1', log, asyncio.Event(), gate)
+            m2 = QueueWorker('m2', log, asyncio.Event(), gate)
+            machine = self.machine_cls(model=[m1, m2], states=['A', 'B', 'C'], initial='A', queued=True)
+            machine.add_transition('start', 'A', 'B', before='on_start')
+            machine.add_transition('boom', 'B', 'C', before='on_boom')
+            machine.add_transition('finish', 'B', 'C', after='on_finish')
+
+            # m1 blocks inside its 'start' transition; task1 drains the shared queue
+            task1 = asyncio.ensure_future(m1.start())
+            await m1.entered.wait()
+            # all subsequent events land in the shared queue and return immediately
+            self.assertTrue(await m2.start())
+            self.assertTrue(await m1.boom())
+            self.assertTrue(await m2.finish())
+            gate.set()
+            # the exception propagates to the task that drains the shared queue
+            with self.assertRaises(ValueError):
+                await task1
+
+            # events are executed strictly in FIFO order across models
+            self.assertEqual([('enter', 'm1'), ('start', 'm1'),
+                              ('enter', 'm2'), ('start', 'm2'),
+                              ('boom', 'm1')], log)
+            # m1's failure cleared the shared queue: m2's queued 'finish' was discarded as well
+            self.assertTrue(m1.is_B())
+            self.assertTrue(m2.is_B())
+            self.assertEqual(0, len(machine._transition_queue))
         asyncio.run(run())
 
     def test_queued_remove(self):
